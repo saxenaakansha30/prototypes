@@ -126,8 +126,60 @@ class AgentState(TypedDict):
     node_plan: List[str]
     current_node_index: int
     active_node: Optional[str]
+    input_valid: bool
 
 # Nodes
+
+# GUARDRAIL: INPUT SCOPE VALIDATOR
+
+INPUT_SCOPE_PROMPT = """
+YYou are a scope validator for the mentoring system. Your only job is to decide if the user's request is within scope.
+
+In-scope: questions about employees, mentors, skills, availability and mentor matching.
+Out-of-scope: questions about salaries, promotions, personal information, or any other unrelated topics.
+
+Reply wih ONLY a JSON Object:
+
+Correct format:
+{"valid": true, "reason": "...."}
+"""
+
+
+# Input Scope Validator
+def input_scope_validator(state: AgentState) -> dict:
+    """
+    Validate the input scope of the agent state.
+
+    Args:
+        state (AgentState): The current state of the agent.
+
+    Returns:
+        dict: The updated state after validation.
+    """
+
+    messages = [SystemMessage(content=INPUT_SCOPE_PROMPT)] + list(state["messages"])
+    response = llm.invoke(messages)
+    content = response.content if isinstance(response.content, str) else response.content[0]["text"]
+    match = re.search(r'\{.*?\}', content, re.DOTALL)
+
+    if match:
+        result = json.loads(match.group(0))
+        valid = result.get("valid", False)
+        if not valid:
+            reason = result.get("reason", "Input is out of scope.")
+            return {
+                "input_valid": False,
+                "messages": [AIMessage(content=f"Input is out of scope: {reason}")]
+            }
+
+    return {"input_valid": True}
+
+
+def after_input_validation(state: AgentState) -> str:
+    if state.get("input_valid", True):
+        return "router"
+    else:
+        return "__end__"
 
 # Router Node
 
@@ -224,6 +276,24 @@ def format_reponse(state: AgentState) -> dict:
     response = llm.invoke(messages)
     return {"messages": [response]}
 
+# GAURDRAIL: OUTPUT PII GUARD
+
+_ID_PATTERN = re.compile(r'\b[EM]\d+\b')
+
+def output_pii_guard(state: AgentState) -> dict:
+    last_message = state["messages"][-1]
+    if not last_message or not isinstance(last_message, AIMessage):
+        return {}
+    
+    if not last_message.content:
+        return {}
+    
+    content = last_message.content if isinstance(last_message.content, str) else last_message.content[0]["text"]
+    if not _ID_PATTERN.search(content):
+        return {}
+    
+    return {"messages": [AIMessage(content=_ID_PATTERN.sub("[REDACTED_ID]", content))]}
+
 # Routing Functions for conditional edges
 
 def after_dispatcher(state: AgentState) -> str:
@@ -248,6 +318,7 @@ def after_tools(state: AgentState) -> str:
 # Build Graph
 
 builder = StateGraph(AgentState)
+builder.add_node("input_scope_validator", input_scope_validator)
 builder.add_node("router", router)
 builder.add_node("dispatcher", dispatcher)
 builder.add_node("tools", tool_node)
@@ -255,8 +326,14 @@ builder.add_node("employee_lookup", employee_lookup)
 builder.add_node("mentor_search", mentor_search)
 builder.add_node("availability_check", availability_check)
 builder.add_node("format_response", format_reponse)
+builder.add_node("output_pii_guard", output_pii_guard)
 
-builder.add_edge(START, "router")
+builder.add_edge(START, "input_scope_validator")
+builder.add_conditional_edges("input_scope_validator", after_input_validation, {    
+    "router": "router",
+    "__end__": END
+})
+
 builder.add_edge("router", "dispatcher")
 
 builder.add_conditional_edges("dispatcher", after_dispatcher, {
@@ -279,11 +356,13 @@ builder.add_conditional_edges("tools", after_tools, {
     "dispatcher": "dispatcher"
 })
 
-builder.add_edge("format_response", END)
+builder.add_edge("format_response", "output_pii_guard")
+builder.add_edge("output_pii_guard", END)
 
 graph = builder.compile()
 
 if __name__ == "__main__":
+    # question = "Can you help me find salary of employ E001?"
     question = "Find an available mentor for employee E001 who can help with Python"
 
     mlflow.set_experiment("node-pool-framework-prototype")
